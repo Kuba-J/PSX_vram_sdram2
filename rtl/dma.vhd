@@ -26,6 +26,7 @@ entity dma is
       cpuPaused            : in  std_logic;
       dmaRequest           : out std_logic;
       dmaPrioRequest       : out std_logic;
+      dmaListGap           : out std_logic;
       dmaStallCPU          : out std_logic;
       dmaOn                : out std_logic;
       dmaCpuWindow         : out std_logic;
@@ -51,6 +52,7 @@ entity dma is
       gpu_dmaRequest       : in  std_logic;
       gpu_dmaDrawActive    : in  std_logic;
       DMA_GPU_waiting      : out std_logic := '0';
+      DMA_GPU_busy         : out std_logic;
       DMA_GPU_resumeCpuOwn : out std_logic := '0';
       DMA_GPU_writeEna     : out std_logic := '0';
       DMA_GPU_readEna      : out std_logic := '0';
@@ -203,9 +205,11 @@ begin
 
    toDevice <= dmaSettings.D_CHCR(0);
 
+   dmaListGap <= '1' when (dmaArray(2).chopwaiting = '1' and dmaArray(2).D_CHCR(10 downto 9) = "10") else '0';
+
    -- GPU block DMA RAM->GPU may start even while CPU writes are still queued.
    dmaPrioRequest <= '1' when (dmaRequest = '1' and triggerchannel = 2 and
-                              dmaArray(2).D_CHCR(10 downto 9) = "01" and
+                              (dmaArray(2).D_CHCR(10 downto 9) = "01" or dmaArray(2).D_CHCR(10 downto 9) = "10") and
                               dmaArray(2).D_CHCR(0) = '1') else '0';
 
    ram_cnt <= "00" when (toDevice = '1' and dmaState /= OFF and
@@ -235,6 +239,7 @@ begin
    
    DMA_MDEC_readEna  <= '1' when (dmaState = WORKING and fifoOut_NearFull = '0' and activeChannel = 1 and toDevice = '0') else '0';
    
+   DMA_GPU_busy      <= dmaArray(2).D_CHCR(24);
    DMA_GPU_waiting   <= '1' when (dmaOn = '1' and activeChannel = 2) else
                         '1' when (DPCR((2 * 4) + 3) = '1' and dmaArray(2).D_CHCR(24) = '1') else 
                         '0';
@@ -719,6 +724,9 @@ begin
                         if (dma_data(23) = '1' and toDevice = '1') then
                            dmaState <= LL_END_COMMIT;
                         else
+                           if (dma_data(23) = '1') then
+                              dmaSettings.D_MADR <= unsigned(dma_data(23 downto 0));
+                           end if;
                            dmaState <= STOPPING;
                            if (DICR(16 + activeChannel) = '1' and DICR(23) = '1') then
                               DICR_IRQs(activeChannel) <= '1';

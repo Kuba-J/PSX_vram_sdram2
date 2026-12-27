@@ -77,6 +77,9 @@ entity gpu_poly is
       requestVRAMIdle      : in  std_logic;
       requestVRAMDone      : in  std_logic;
       requestVRAMFast      : out std_logic;
+
+      timingStart          : out std_logic;
+      timingSecond         : out std_logic;
       
       textPalNew           : out std_logic := '0';
       textPalX             : out unsigned(9 downto 0) := (others => '0');   
@@ -255,6 +258,9 @@ architecture arch of gpu_poly is
    signal divResponsePending  : std_logic := '0';
    
 begin 
+
+   timingStart  <= '1' when (state = ISSUE and gpuLogicCe = '1' and ce = '1') else '0';
+   timingSecond <= rec_quad and not quadFirst;
 
    requestFifo <= '1' when (state = REQUESTCOLOR or state = REQUESTPOS or state = REQUESTTEXTURE) else '0';
    

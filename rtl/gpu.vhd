@@ -81,6 +81,7 @@ entity gpu is
       gpu_dmaRequest       : out std_logic;
       gpu_dmaDrawActive    : out std_logic;
       DMA_GPU_waiting      : in  std_logic;
+      DMA_GPU_busy         : in  std_logic;
       DMA_GPU_resumeCpuOwn : in  std_logic;
       DMA_GPU_writeEna     : in  std_logic;
       DMA_GPU_readEna      : in  std_logic;
@@ -151,6 +152,28 @@ architecture arch of gpu is
    signal gpuLogicCe            : std_logic := '0';
    signal gpuLogicCycleCounter  : unsigned(31 downto 0) := (others => '0');
    signal procRetirePending     : std_logic := '0';
+
+   signal rasterActive          : std_logic;
+   signal rasterReadStart       : std_logic := '0';
+   signal rasterReadBeats       : unsigned(3 downto 0) := (others => '0');
+   signal timing_debt           : signed(27 downto 0) := (others => '0');
+   signal timing_delta          : signed(12 downto 0) := (others => '0');
+   signal timing_active         : std_logic := '0';
+   signal timing_ready          : std_logic;
+   signal timing_gapCnt         : unsigned(6 downto 0) := (others => '1');
+   signal timing_late           : std_logic := '1';
+   signal timing_palPhase       : unsigned(7 downto 0) := (others => '0');
+   signal timing_pixelCost      : unsigned(7 downto 0) := (others => '0');
+   signal timing_rowCost        : unsigned(10 downto 0) := (others => '0');
+   signal timing_newRow         : std_logic := '1';
+   signal timing_lastY          : unsigned(8 downto 0) := (others => '0');
+   signal timing_poly           : std_logic := '0';
+   signal timing_texture        : std_logic := '0';
+   signal timing_shading        : std_logic := '0';
+   signal timing_semi           : std_logic := '0';
+   signal poly_timingStart      : std_logic;
+   signal poly_timingSecond     : std_logic;
+   signal pipeline_texMiss      : std_logic;
 
    signal gp0HeaderPending     : std_logic := '0';
    signal fifoIn_ParamFetching : std_logic := '0';
@@ -278,6 +301,7 @@ architecture arch of gpu is
    signal drawingOffsetX            : signed(10 downto 0) := (others => '0');
    signal drawingOffsetY            : signed(10 downto 0) := (others => '0');
    signal interlacedDrawing         : std_logic;
+   signal renderActiveLineLSB       : std_logic;
       
    -- FIFO IN  
    signal fifoIn_reset              : std_logic; 
@@ -332,6 +356,8 @@ architecture arch of gpu is
    signal vramFill_requestFifo      : std_logic; 
    signal vramFill_done             : std_logic; 
    signal vramFill_CmdDone          : std_logic; 
+   signal vramFill_timingRow        : std_logic;
+   signal vramFill_timingWidth      : unsigned(6 downto 0);
    signal vramFill_pixelColor       : std_logic_vector(15 downto 0);
    signal vramFill_pixelAddr        : unsigned(19 downto 0);
    signal vramFill_pixelWrite       : std_logic;
@@ -617,10 +643,141 @@ begin
                phaseSum := ('0' & gpuLogicPhaseAcc) + ('0' & GPU_LOGIC_STEP_NTSC);
             end if;
             gpuLogicPhaseAcc <= phaseSum(31 downto 0);
-            gpuLogicCe       <= phaseSum(32);
+            gpuLogicCe       <= phaseSum(32) or rasterActive;
             if phaseSum(32) = '1' then
                gpuLogicCycleCounter <= gpuLogicCycleCounter + 1;
             end if;
+         end if;
+      end if;
+   end process;
+
+   rasterActive <= '1' when (proc_idle = '0' and (proc_cmdClass = "001" or proc_cmdClass = "011")) else '0';
+   timing_ready <= '1' when (timing_active = '0' or timing_debt(27) = '1') else '0';
+
+   process (clk2x)
+      variable base   : unsigned(14 downto 0);
+      variable charge : unsigned(12 downto 0);
+      variable tick   : unsigned(5 downto 0);
+      variable phase  : unsigned(8 downto 0);
+   begin
+      if rising_edge(clk2x) then
+         if (reset = '1' or softReset = '1' or SS_reset = '1') then
+            timing_debt     <= (others => '0');
+            timing_delta    <= (others => '0');
+            timing_active   <= '0';
+            timing_gapCnt   <= (others => '1');
+            timing_late     <= '1';
+            timing_palPhase <= (others => '0');
+         elsif (ce = '1') then
+
+            if (fifoIn_Valid = '1' and proc_idle = '1') then
+               timing_poly    <= not fifoIn_Dout(30);
+               timing_shading <= fifoIn_Dout(28) and not fifoIn_Dout(30);
+               timing_texture <= fifoIn_Dout(26);
+               timing_semi    <= fifoIn_Dout(25);
+            end if;
+
+            tick := to_unsigned(32, 6);
+            if (isPal = '1') then
+               phase := ('0' & timing_palPhase) + 75;
+               timing_palPhase <= phase(7 downto 0);
+               if (phase(8) = '1') then tick := to_unsigned(31, 6); end if;
+            end if;
+
+            charge := (others => '0');
+            if (rect_pipeline_new = '1' or poly_pipeline_new = '1') then
+               charge := resize(timing_pixelCost, 13);
+               if (timing_newRow = '1' or pipeline_y /= timing_lastY) then
+                  charge := charge + timing_rowCost;
+               end if;
+               timing_newRow <= '0';
+               timing_lastY  <= pipeline_y;
+            end if;
+            if (vramFill_timingRow = '1') then
+               charge := to_unsigned(320, 13) + resize(vramFill_timingWidth * to_unsigned(85, 7), 13);
+            end if;
+            if (pipeline_texMiss = '1') then
+               charge := charge + 565;
+            end if;
+
+            if (timing_active = '1') then
+               timing_gapCnt <= (others => '0');
+               timing_late   <= '0';
+            elsif (timing_gapCnt(6) = '0') then
+               timing_gapCnt <= timing_gapCnt + 1;
+            end if;
+            if (proc_idle = '1' and timing_active = '0' and timing_gapCnt(5) = '1' and DMA_GPU_busy = '0') then
+               timing_late <= '1';
+            end if;
+
+            if (timing_gapCnt(6) = '0' or timing_active = '1') then
+               timing_delta <= signed(charge) - signed(resize(tick, 13));
+            else
+               timing_delta <= (others => '0');
+            end if;
+            if (proc_idle = '1' and timing_active = '0' and timing_gapCnt = 32 and DMA_GPU_busy = '1') then
+               timing_delta  <= to_signed(1024, 13);
+               timing_gapCnt <= (others => '1');
+            end if;
+
+            if (rect_CmdDone = '1' or poly_timingStart = '1' or vramFill_CmdDone = '1') then
+               base             := to_unsigned(3200, 15);
+               timing_pixelCost <= to_unsigned(33, 8);
+               timing_rowCost   <= to_unsigned(128, 11);
+               if (vramFill_CmdDone = '1') then
+                  base := to_unsigned(640, 15);
+               elsif (timing_poly = '0') then
+                  if (timing_texture = '1') then
+                     timing_pixelCost <= to_unsigned(32, 8);
+                  elsif (timing_semi = '1') then
+                     timing_pixelCost <= to_unsigned(50, 8);
+                     timing_rowCost   <= to_unsigned(512, 11);
+                  else
+                     timing_pixelCost <= to_unsigned(34, 8);
+                  end if;
+               elsif (timing_texture = '1' and timing_shading = '1') then
+                  base             := to_unsigned(18880, 15);
+                  if (poly_timingSecond = '1') then base := to_unsigned(12800, 15); end if;
+                  timing_pixelCost <= to_unsigned(64, 8);
+                  if (timing_semi = '1') then
+                     timing_pixelCost <= to_unsigned(67, 8);
+                     timing_rowCost   <= to_unsigned(192, 11);
+                  end if;
+               elsif (timing_texture = '1') then
+                  base             := to_unsigned(8320, 15);
+                  if (poly_timingSecond = '1') then base := to_unsigned(5440, 15); end if;
+                  timing_pixelCost <= to_unsigned(65, 8);
+               elsif (timing_shading = '1') then
+                  base             := to_unsigned(12800, 15);
+                  if (poly_timingSecond = '1') then base := to_unsigned(8640, 15); end if;
+                  timing_pixelCost <= to_unsigned(65, 8);
+                  if (timing_semi = '1') then
+                     timing_pixelCost <= to_unsigned(67, 8);
+                     timing_rowCost   <= to_unsigned(192, 11);
+                  end if;
+               else
+                  if (poly_timingSecond = '1') then base := (others => '0'); end if;
+                  if (timing_semi = '1') then
+                     timing_pixelCost <= to_unsigned(50, 8);
+                     timing_rowCost   <= to_unsigned(320, 11);
+                  end if;
+               end if;
+               timing_newRow <= '1';
+               timing_active <= '1';
+               if (timing_active = '0' and timing_late = '1') then
+                  timing_debt <= signed(resize(base, 28));
+               else
+                  timing_debt <= timing_debt + timing_delta + signed(resize(base, 28));
+               end if;
+            else
+               if (timing_debt(27 downto 22) /= "100000") then
+                  timing_debt <= timing_debt + timing_delta;
+               end if;
+               if (proc_idle = '1') then
+                  timing_active <= '0';
+               end if;
+            end if;
+
          end if;
       end if;
    end process;
@@ -803,6 +960,7 @@ begin
    GPUSTAT(28)             <= ReadyRecDMA_bit28;
    GPUSTAT(30 downto 29)   <= GPUSTAT_DMADirection;
    GPUSTAT(31)             <= videoout_reports.GPUSTAT_DrawingOddline;
+   renderActiveLineLSB     <= videoout_reports.GPUSTAT_DrawingOddline when syncVideoOut = '0' else videoout_reports.activeLineLSB;
 
    GPUSTAT_DMADataRequest <= '0' when (GPUSTAT_DMADirection = "00") else
                              not fifoIn_FullLogical when (GPUSTAT_DMADirection = "01") else
@@ -1042,6 +1200,9 @@ begin
                            when 5 => --Get Drawing Offset
                               GPUREAD <= x"00" & "00" & std_logic_vector(drawingOffsetY) & std_logic_vector(drawingOffsetX);
                            
+                           when 7 => --Get GPU version (v2)
+                              GPUREAD <= x"00000002";
+
                            when others => null;
                         end case;
                      
@@ -1298,7 +1459,7 @@ begin
                drawMode(11)         <= poly_drawModeRec(11);
             end if;
             
-            if (clk2xIndex = '1') then
+            if (clk2xIndex = '0') then
                irq_GPU <= '0';
             end if;
          
@@ -1377,7 +1538,7 @@ begin
             if (proc_done = '1') then
                procRetirePending <= '1';
             end if;
-            if (gpuLogicCe = '1' and (procRetirePending = '1' or proc_done = '1')) then
+            if (gpuLogicCe = '1' and timing_ready = '1' and (procRetirePending = '1' or proc_done = '1')) then
                procRetirePending    <= '0';
                GPUSTAT_WFEPBlocked <= '0';
                WFEPTransfer        <= '0';
@@ -1437,7 +1598,7 @@ begin
       REPRODUCIBLEGPUTIMING=> REPRODUCIBLEGPUTIMING,      
       
       interlacedDrawing    => interlacedDrawing,
-      activeLineLSB        => videoout_reports.activeLineLSB,    
+      activeLineLSB        => renderActiveLineLSB,    
       
       proc_idle            => proc_idle,
       fifo_Valid           => fifoIn_Valid, 
@@ -1445,6 +1606,8 @@ begin
       requestFifo          => vramFill_requestFifo,
       done                 => vramFill_done,
       CmdDone              => vramFill_CmdDone,
+      timingRow            => vramFill_timingRow,
+      timingWidth          => vramFill_timingWidth,
       
       pixelStall           => pixelStall,
       fifoOut_idle         => fifoOut_idle,
@@ -1556,6 +1719,7 @@ begin
       clk2x                => clk2x,     
       ce                   => ce,
       gpuLogicCe           => gpuLogicCe,        
+      isPal                => isPal,
       reset                => softreset or SS_reset,   
       drawer_reset         => drawer_reset,
 
@@ -1604,7 +1768,7 @@ begin
       
       DrawPixelsMask       => GPUSTAT_DrawPixelsMask,
       interlacedDrawing    => interlacedDrawing,
-      activeLineLSB        => videoout_reports.activeLineLSB,    
+      activeLineLSB        => renderActiveLineLSB,    
       drawingOffsetX       => drawingOffsetX,   
       drawingOffsetY       => drawingOffsetY,   
       drawingAreaLeft      => drawingAreaLeft,  
@@ -1663,7 +1827,7 @@ begin
       
       DrawPixelsMask       => GPUSTAT_DrawPixelsMask,
       interlacedDrawing    => interlacedDrawing,
-      activeLineLSB        => videoout_reports.activeLineLSB,    
+      activeLineLSB        => renderActiveLineLSB,    
       drawingOffsetX       => drawingOffsetX,   
       drawingOffsetY       => drawingOffsetY,   
       drawingAreaLeft      => drawingAreaLeft,  
@@ -1700,7 +1864,7 @@ begin
       requestVRAMYPos      => rect_reqVRAMYPos,  
       requestVRAMSize      => rect_reqVRAMSize,  
       requestVRAMIdle      => grant_rect,
-      requestVRAMDone      => rect_reqVRAMDonePhysical,
+      requestVRAMDone      => rect_reqVRAMDonePhysical or rasterReadStart,
       requestVRAMFast      => rect_reqVRAMFast,
       
       textPalNew           => rect_textPalNew,
@@ -1729,7 +1893,7 @@ begin
       
       DrawPixelsMask       => GPUSTAT_DrawPixelsMask,
       interlacedDrawing    => interlacedDrawing,
-      activeLineLSB        => videoout_reports.activeLineLSB,    
+      activeLineLSB        => renderActiveLineLSB,    
       drawingOffsetX       => drawingOffsetX,   
       drawingOffsetY       => drawingOffsetY,   
       drawingAreaLeft      => drawingAreaLeft,  
@@ -1781,7 +1945,9 @@ begin
       requestVRAMYPos      => poly_reqVRAMYPos,  
       requestVRAMSize      => poly_reqVRAMSize,  
       requestVRAMIdle      => grant_poly,
-      requestVRAMDone      => reqVRAMDoneLogical(5),
+      requestVRAMDone      => reqVRAMDoneLogical(5) or rasterReadStart,
+      timingStart          => poly_timingStart,
+      timingSecond         => poly_timingSecond,
       requestVRAMFast      => poly_reqVRAMFast,
       
       textPalNew           => poly_textPalNew,
@@ -1823,6 +1989,7 @@ begin
       ce                   => ce,
       gpuLogicCe           => gpuLogicCe,
       pipelineStageCe      => pipelineStageCe,
+      texMiss              => pipeline_texMiss,
       reset                => softreset or SS_reset,
 
       noTexture            => noTexture,     
@@ -2153,6 +2320,17 @@ begin
          else
          
             reqVRAMDone <= '0';
+
+            rasterReadStart <= '0';
+            if (vramState = IDLE) then
+               rasterReadBeats <= (others => '0');
+            elsif (vramState = READVRAM and vram_DOUT_READY = '1' and rasterReadBeats(3) = '0') then
+               rasterReadBeats <= rasterReadBeats + 1;
+               if (rasterReadBeats = 7 and reqVRAMtwice = '0' and reqVRAMnext = 0 and reqVRAMwrap = 0 and reqVRAMremain > 0 and
+                   (reqVRAMTransportOwner = VRAMOWN_RECT or reqVRAMTransportOwner = VRAMOWN_POLY)) then
+                  rasterReadStart <= '1';
+               end if;
+            end if;
          
             case (vramState) is
                when IDLE =>

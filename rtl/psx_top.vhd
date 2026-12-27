@@ -487,6 +487,9 @@ architecture arch of psx_top is
    signal dmaCpuWindow           : std_logic;
    signal dmaRequest             : std_logic;
    signal dmaPrioRequest         : std_logic;
+   signal dmaListGap             : std_logic;
+   signal dmaListGapUsed         : std_logic := '0';
+   signal dmaListGapExtra        : unsigned(2 downto 0) := (others => '0');
    signal dmaStallCPU            : std_logic;
    signal canDMA                 : std_logic;
    signal ignoreDMACDTiming      : std_logic;
@@ -501,6 +504,7 @@ architecture arch of psx_top is
    signal gpu_dmaRequest         : std_logic;
    signal gpu_dmaDrawActive      : std_logic;
    signal DMA_GPU_waiting        : std_logic;
+   signal DMA_GPU_busy          : std_logic;
    signal DMA_GPU_resumeCpuOwn   : std_logic;
    signal DMA_GPU_writeEna       : std_logic;
    signal DMA_GPU_readEna        : std_logic;
@@ -757,7 +761,28 @@ begin
    
    -- ce generation
    -- GPU block uploads bypass queued CPU writes only when the bus is free.
-   canDMA <= memMuxIdle or (dmaPrioRequest and memMuxBusFree);
+   canDMA <= (memMuxIdle or (dmaPrioRequest and memMuxBusFree)) when (dmaListGapExtra = 0) else '0';
+
+   process (clk1x)
+   begin
+      if rising_edge(clk1x) then
+         if (dmaListGap = '0') then
+            dmaListGapUsed <= '0';
+         elsif (memMuxBusFree = '0') then
+            dmaListGapUsed <= '1';
+         end if;
+
+         if (dmaListGap = '1' and dmaListGapUsed = '0' and ram_cpu_ena = '1' and cpuPaused = '0') then
+            if (ram_cpu_rnw = '0') then
+               dmaListGapExtra <= "100";
+            elsif (ram_cpu_Adr(24 downto 23) = "01") then
+               dmaListGapExtra <= "001";
+            end if;
+         elsif (dmaListGapExtra > 0 and memMuxBusFree = '1') then
+            dmaListGapExtra <= dmaListGapExtra - 1;
+         end if;
+      end if;
+   end process;
    
    isPaused <= pausing;
    
@@ -1268,6 +1293,7 @@ begin
       cpuPaused            => cpuPaused,
       dmaRequest           => dmaRequest,
       dmaPrioRequest       => dmaPrioRequest,
+      dmaListGap           => dmaListGap,
       dmaStallCPU          => dmaStallCPU,
       dmaOn                => dmaOn,
       dmaCpuWindow         => dmaCpuWindow,
@@ -1293,6 +1319,7 @@ begin
       gpu_dmaRequest       => gpu_dmaRequest,  
       gpu_dmaDrawActive    => gpu_dmaDrawActive,
       DMA_GPU_waiting      => DMA_GPU_waiting,
+      DMA_GPU_busy         => DMA_GPU_busy,
       DMA_GPU_resumeCpuOwn => DMA_GPU_resumeCpuOwn,
       DMA_GPU_writeEna     => DMA_GPU_writeEna,
       DMA_GPU_readEna      => DMA_GPU_readEna, 
@@ -1542,6 +1569,7 @@ begin
       gpu_dmaRequest       => gpu_dmaRequest,  
       gpu_dmaDrawActive    => gpu_dmaDrawActive,
       DMA_GPU_waiting      => DMA_GPU_waiting,
+      DMA_GPU_busy         => DMA_GPU_busy,
       DMA_GPU_resumeCpuOwn => DMA_GPU_resumeCpuOwn,
       DMA_GPU_writeEna     => DMA_GPU_writeEna,
       DMA_GPU_readEna      => DMA_GPU_readEna, 
@@ -1733,7 +1761,7 @@ begin
       ce                   => ce,   
       reset                => reset_intern,
       
-      pauseNext            => cpuPaused or (dmaRequest and canDMA) or dmaPrioRequest,
+      pauseNext            => cpuPaused or (dmaRequest and canDMA) or dmaPrioRequest or dmaListGapUsed,
       isIdle               => memMuxIdle,
       isBusFree            => memMuxBusFree,
          

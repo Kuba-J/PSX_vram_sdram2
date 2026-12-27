@@ -13,6 +13,7 @@ entity gpu_vram2cpu is
       clk2x                : in  std_logic;
       ce                   : in  std_logic;
       gpuLogicCe           : in  std_logic;
+      isPal                : in  std_logic;
       reset                : in  std_logic;
       drawer_reset         : in  std_logic;
       
@@ -75,6 +76,11 @@ architecture arch of gpu_vram2cpu is
    signal xCnt          : unsigned(10 downto 0);
    signal yCnt          : unsigned(9 downto 0);
    
+   constant PACE_CREDIT    : integer := 1000;
+   constant PACE_COST_NTSC : integer := 1752;
+   constant PACE_COST_PAL  : integer := 1736;
+   signal paceAcc          : signed(21 downto 0) := (others => '0');
+
    signal drawTiming    : unsigned(6 downto 0);
    
    --fifo
@@ -93,7 +99,7 @@ begin
 
    requestFifo <= '1' when (state = REQUESTWORD2 or state = REQUESTWORD3) else '0';
    
-   requestVRAMEnable <= '1'      when (state = READVRAM and Fifo_NearFull = '0') else '0';
+   requestVRAMEnable <= '1'      when (state = READVRAM and Fifo_NearFull = '0' and paceAcc >= 0) else '0';
    requestVRAMXPos   <= srcX     when (state = READVRAM)                         else (others => '0');
    requestVRAMYPos   <= srcY     when (state = READVRAM)                         else (others => '0');
    requestVRAMSize   <= widtVram when (state = READVRAM)                         else (others => '0');
@@ -163,6 +169,20 @@ begin
             done        <= '0';
             CmdDone     <= '0';
          
+            if (state = IDLE or state = REQUESTFIRST) then
+               paceAcc <= (others => '0');
+            elsif (gpuLogicCe = '1') then
+               if (state = WRITING) then
+                  if (isPal = '1') then
+                     paceAcc <= paceAcc + to_signed(PACE_CREDIT - PACE_COST_PAL, 22);
+                  else
+                     paceAcc <= paceAcc + to_signed(PACE_CREDIT - PACE_COST_NTSC, 22);
+                  end if;
+               elsif (state /= READVRAM or paceAcc < 0) then
+                  paceAcc <= paceAcc + to_signed(PACE_CREDIT, 22);
+               end if;
+            end if;
+
             if (state /= IDLE and gpuLogicCe = '1') then
                drawTiming <= drawTiming + 1;
             end if;
@@ -215,7 +235,7 @@ begin
                when READVRAM =>
                   xSrc <= srcX;
                   xCnt <= (others => '0');
-                  if (requestVRAMIdle = '1' and Fifo_NearFull = '0') then
+                  if (requestVRAMIdle = '1' and Fifo_NearFull = '0' and paceAcc >= 0) then
                      state      <= WAITREAD;
                      drawTiming <= (others => '0');
                   end if;

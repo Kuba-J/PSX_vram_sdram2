@@ -163,7 +163,6 @@ architecture arch of cd_top is
    signal CDDA_outcnt               : integer range 0 to 8;
       
    signal seekOnDiskCmd             : std_logic := '0';
-   signal stop_afterseek            : std_logic := '0';
    signal setMode                   : std_logic := '0';
    signal newMode                   : std_logic_vector(7 downto 0);
    signal readSN                    : std_logic := '0';
@@ -491,6 +490,42 @@ architecture arch of cd_top is
       elsif (mm <= 74) then return 21;
       else return 22;
       end if;
+   end function;
+
+
+   -- Seek timing based on measurements from real PlayStation hardware (SCPH-5501).
+   function getMeasuredSeekTimeMul(distance : integer; doubleSpeed : std_logic) return integer is
+      variable mul : integer range 0 to 200;
+   begin
+      if (doubleSpeed = '1') then
+         if    (distance < 32)     then mul := 23;
+         elsif (distance < 128)    then mul := 12;
+         elsif (distance < 512)    then mul := 14;
+         elsif (distance < 2048)   then mul := 21;
+         elsif (distance < 4096)   then mul := 22 + distance / 256;
+         elsif (distance < 8192)   then mul := 30 + distance / 512;
+         elsif (distance < 16384)  then mul := 46;
+         elsif (distance < 32768)  then mul := 43;
+         elsif (distance < 131072) then mul := 27 + distance / 2048;
+         else                           mul := 59 + distance / 4096;
+         end if;
+      else
+         if    (distance < 32)    then mul := 23;
+         elsif (distance < 128)   then mul := 22;
+         elsif (distance < 512)   then mul := 16;
+         elsif (distance < 2048)  then mul := 17;
+         elsif (distance < 4500)  then mul := 3 + distance / 128;
+         elsif (distance < 8192)  then mul := 37;
+         elsif (distance < 16384) then mul := 33;
+         elsif (distance < 32768) then mul := 27;
+         elsif (distance < 65536) then mul := 31 + distance / 8192;
+         elsif (distance < 86016) then mul := 38;
+         else                          mul := 17 + distance / 4096;
+         end if;
+      end if;
+
+      if (mul > 137) then return 137; end if;
+      return mul;
    end function;
 
    -- debug
@@ -894,7 +929,6 @@ begin
             getIDAck                <= '0';
             softReset               <= '0';
             seekOnDiskCmd           <= '0';
-            stop_afterseek          <= '0';
             setMode                 <= '0';
             readSN                  <= '0';
             play                    <= '0';
@@ -1125,9 +1159,6 @@ begin
                            errorResponseCmd_new    <= '1';
                            errorResponseCmd_error  <= x"01"; -- STAT_ERROR
                            errorResponseCmd_reason <= x"80"; -- NOT_READY
-                           if (readAfterSeek = '1') then
-                              stop_afterseek <= '1';
-                           end if;
                         else
                            cmdAck      <= '1';
                            cmdPending  <= '0';
@@ -1767,6 +1798,7 @@ begin
       variable skipreading     : std_logic;
       variable physicalLBANew  : integer range 0 to 524287;
       variable phy_spt_v       : integer range 8 to 22;															
+      variable seekSpt_v       : integer range 8 to 22;
    begin
       if (rising_edge(clk1x)) then
 
@@ -2092,36 +2124,22 @@ begin
                end if;
             end if;    
             
-            if (stop_afterseek = '1') then
-               readAfterSeek <= '0';
-               playAfterSeek <= '0';
-            end if;
-            
             if (calcSeekTime = '1') then
             
                addSeekTime <= '1';
                
-               -- todo: research more accurate values
-               if (diffLBA < 3) then
-                  seekTimeMul <= 3;
-               elsif (diffLBA < 5) then
-                  seekTimeMul <= diffLBA;
-               elsif (diffLBA < 32) then
-                  seekTimeMul <= 5;
-               elsif (diffLBA < 75) then
-                  seekTimeMul <= 5 + diffLBA / 8; -- 5 .. 14
-               elsif (diffLBA < 4500) then
-                  seekTimeMul <= 14 + diffLBA / 256; -- 14 .. 31
-            
-               elsif (diffLBA < 250000) then
-                  seekTimeMul <= 31 + diffLBA / 8192; -- 31 .. 73            
-               else
-                  -- extreme sled seek only when starting from inner position after Stop
-                  if (currentLBA = 0) then
-                     seekTimeMul <= 137;
+               seekSpt_v := getSectorsPerTrack(currentLBA);
+               if (diffLBA <= seekSpt_v) then
+                  if (readLBA > currentLBA) then
+                     if (diffLBA < 2) then seekTimeMul <= 1; else seekTimeMul <= diffLBA - 1; end if;
                   else
-                     seekTimeMul <= 31 + diffLBA / 8192;
+                     if (diffLBA >= seekSpt_v - 1) then seekTimeMul <= 0; else seekTimeMul <= seekSpt_v - diffLBA - 1; end if;
                   end if;
+               -- extreme sled seek only when starting from inner position after Stop
+               elsif (diffLBA >= 250000 and currentLBA = 0) then
+                  seekTimeMul <= 137;
+               else
+                  seekTimeMul <= getMeasuredSeekTimeMul(diffLBA, modeReg(7));
                end if;
 			   
             end if;
@@ -2700,7 +2718,7 @@ begin
 
                   if ((subchannelSector - startLBA) >= PREGAPSIZE) then
                      nextSubdata(2)       <= x"01"; -- index number
-                     if (isAudio = '0') then
+                     if (isAudio = '0' and trackNumberBCD /= x"01") then
                         subchannelLBAwork    <= subchannelSector - startLBA;
                      else
                         subchannelLBAwork    <= subchannelSector - startLBA - PREGAPSIZE;

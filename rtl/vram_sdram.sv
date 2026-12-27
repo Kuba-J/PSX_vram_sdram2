@@ -692,14 +692,14 @@ reg [63:0] rf_mem [0:(1<<RF_AW)-1];
 reg [RF_AW:0] rf_wbin = 0, rf_wgray = 0;
 reg [RF_AW:0] rf_rbin = 0, rf_rgray = 0;
 reg [RF_AW:0] rf_rgray_s1 = 0;
-reg [RF_AW:0] rf_wgray_s1 = 0, rf_wgray_s2 = 0;
+reg [RF_AW:0] rf_wgray_s1 = 0;
 
 wire [RF_AW:0] rf_wbin_next  = rf_wbin + 1'b1;
 wire [RF_AW:0] rf_wgray_next = (rf_wbin_next >> 1) ^ rf_wbin_next;
 wire [RF_AW:0] rf_rbin_next  = rf_rbin + 1'b1;
 wire [RF_AW:0] rf_rgray_next = (rf_rbin_next >> 1) ^ rf_rbin_next;
 wire rf_full  = (rf_wgray_next == {~rf_rgray_s1[RF_AW:RF_AW-1], rf_rgray_s1[RF_AW-2:0]});
-wire rf_empty = (rf_rgray == rf_wgray_s2);
+wire rf_empty = (rf_rgray == rf_wgray_s1);
 
 always @(posedge clk_ram) begin
    if (init) begin
@@ -730,12 +730,10 @@ always @(posedge clk_gpu) begin
       rf_rbin          <= 0;
       rf_rgray         <= 0;
       rf_wgray_s1      <= 0;
-      rf_wgray_s2      <= 0;
       vram_DOUT        <= 64'd0;
       vram_DOUT_READY  <= 1'b0;
    end else begin
       rf_wgray_s1 <= rf_wgray;
-      rf_wgray_s2 <= rf_wgray_s1;
       vram_DOUT_READY <= 1'b0;
 
       if (!rf_empty) begin

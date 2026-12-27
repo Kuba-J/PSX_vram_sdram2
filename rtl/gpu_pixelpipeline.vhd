@@ -12,6 +12,7 @@ entity gpu_pixelpipeline is
       ce                   : in  std_logic;
       gpuLogicCe           : in  std_logic;
       pipelineStageCe      : in  std_logic;
+      texMiss              : out std_logic := '0';
       reset                : in  std_logic;
 	        
       noTexture            : in  std_logic;
@@ -578,6 +579,7 @@ begin
       if rising_edge(clk2x) then
          
          tag_wren_a    <= '0';
+         texMiss       <= '0';
          
          if state = WAITPALETTE then
             if requestVRAMDone = '1' then
@@ -691,6 +693,7 @@ begin
                      cacherequest <= not cachehit;
                   elsif (stage0_valid = '1' and stage0_texture = '1' and cachehit(0) = '0') then
                      state           <= L2CHECK;
+                     texMiss         <= '1';
                      cacherequest    <= (others => '0');
                      tag_data_a      <= std_logic_vector(tag_data(0));
                      tag_address_a   <= tag_addr(0);
@@ -751,7 +754,7 @@ begin
                   end if;
 
                when WAITTEXTURE =>
-                  if textureDonePending = '1' or requestVRAMDone = '1' then
+                  if vram_DOUT_READY = '1' or textureDonePending = '1' or requestVRAMDone = '1' then
                      textureDonePending <= '0';
                      state <= TEXTURECOMMIT;
                   end if;

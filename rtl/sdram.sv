@@ -138,6 +138,19 @@ reg clk3xIndex      = 0;
 
 reg ram_idleNext    = 0;
 
+reg ch1_rq, ch2_rq, ch3_rq, refreshForce_req;
+
+localparam refresh_short = 8'd40;
+localparam refresh_quiet = 8'd96;
+localparam refresh_long  = 8'd254;
+reg signed [4:0] refresh_owed  = 0;
+reg        [7:0] quiet_cnt     = 0;
+reg              refresh_burst = 0;
+wire             ram_access    = ch1_req || ch1_rq || ch2_req || ch2_rq || ch3_rq || ~dmafifo_empty;
+wire             refresh_now   = (refresh_owed >= 8) ||
+                                 (!ram_access && (refresh_burst || (refresh_owed >= 4 && quiet_cnt == refresh_short)));
+reg              refresh_start;
+
 assign ram_idle = ram_idleNext && !ch3_req;
 
 reg [10:0] lastbank;
@@ -216,7 +229,6 @@ reg       dma_reqprocessed_ramclock = 0;
 
 reg  [3:0] state = STATE_STARTUP;
 
-reg ch1_rq, ch2_rq, ch3_rq, refreshForce_req;
 reg saved_wr;
 reg saved_128read = 0;
 
@@ -258,6 +270,14 @@ always @(posedge clk) begin
 	refreshForce_req <= refreshForce_req | (refreshForce & ~refreshForce_1);
 
 	refresh_count <= refresh_count+1'b1;
+	if (refresh_count == cycles_per_refresh) refresh_count <= 14'd1;
+
+	refresh_start = 0;
+	if (ram_access) quiet_cnt <= 0;
+	else if (~&quiet_cnt) quiet_cnt <= quiet_cnt + 1'b1;
+
+	if (ram_access || ((quiet_cnt < refresh_long) ? (refresh_owed <= 0) : (refresh_owed <= -8))) refresh_burst <= 0;
+	else if (quiet_cnt == refresh_quiet || quiet_cnt == refresh_long || (quiet_cnt > refresh_long && refresh_owed >= 0)) refresh_burst <= 1;
 
 	data_ready_delay1 <= data_ready_delay1>>1;
 	data_ready_delay2 <= data_ready_delay2>>1;
@@ -396,17 +416,6 @@ always @(posedge clk) begin
          
          STATE_IDLE_1: begin
             state      <= STATE_IDLE;
-            // mask possible refresh to reduce colliding.
-            if (refresh_count > cycles_per_refresh) begin
-               //------------------------------------------------------------------------
-               //-- Start the refresh cycle. 
-               //-- This tasks tRFC (66ns), so 7 idle cycles are needed @ 120MHz
-               //------------------------------------------------------------------------
-               state    <= STATE_RFSH;
-               command  <= CMD_AUTO_REFRESH;
-               chip     <= 0;
-               refresh_count <= refresh_count - cycles_per_refresh + 1'd1;
-            end
          end
    
          STATE_RFSH: begin
@@ -417,16 +426,12 @@ always @(posedge clk) begin
    
          STATE_IDLE: begin
             saved_128read <= 0;
-            if (refreshForce_req || refresh_count > cycles_per_refresh) begin
+            if (refreshForce_req || refresh_now) begin
                state            <= STATE_RFSH;
                command          <= CMD_AUTO_REFRESH;
                chip             <= 0;
                refreshForce_req <= 0;
-               if (refresh_count > cycles_per_refresh)
-                  refresh_count <= refresh_count - cycles_per_refresh + 1'd1;
-               else
-                  refresh_count <= 14'd0;
-               
+               refresh_start     = 1;
             end else if(~dmafifo_empty) begin
                {cas_addr[12:9],SDRAM_BA,SDRAM_A,cas_addr[8:0]} <= {2'b00, 1'b0, dmafifo_adr[25:1]};
                chip         <= dmafifo_adr[26];
@@ -536,7 +541,13 @@ always @(posedge clk) begin
          end
       endcase
    
+      if (refresh_count == cycles_per_refresh && !refresh_start && refresh_owed < 15)
+         refresh_owed <= refresh_owed + 1'd1;
+      else if (refresh_count != cycles_per_refresh && refresh_start && refresh_owed > -8)
+         refresh_owed <= refresh_owed - 1'd1;
+
       if (init) begin
+         refresh_owed <= 0;
          state <= STATE_STARTUP;
          refresh_count <= startup_refresh_max - sdram_startup_cycles;
       end

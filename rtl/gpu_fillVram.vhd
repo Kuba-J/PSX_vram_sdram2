@@ -22,6 +22,8 @@ entity gpu_fillVram is
       requestFifo          : out std_logic := '0';
       done                 : out std_logic := '0';
       CmdDone              : out std_logic := '0';
+      timingRow            : out std_logic := '0';
+      timingWidth          : out unsigned(6 downto 0);
       
       pixelStall           : in  std_logic;
       fifoOut_idle         : in  std_logic;
@@ -63,6 +65,8 @@ architecture arch of gpu_fillVram is
   
 begin 
 
+   timingWidth <= widt(10 downto 4);
+
    requestFifo <= '1' when (state = REQUESTWORD2 or state = REQUESTWORD3) else '0';
 
    -- fill VRAM
@@ -88,6 +92,7 @@ begin
             
             done       <= '0';
             CmdDone    <= '0';
+            timingRow  <= '0';
          
             case (state) is
             
@@ -145,6 +150,7 @@ begin
                            x <= x + 4;
                         else
                            lineEnd := '1';
+                           timingRow <= '1';
                         end if;
 
                         if (runWords = 15 or lineEnd = '1' or col(9 downto 2) = x"FF") then
