@@ -8,6 +8,24 @@ This is a modified version of the [PSX_MiSTer_core](https://github.com/MiSTer-de
 
 The goal is to give the GPU its own memory, separate from the rest of the system, while preserving the original PlayStation's GPU timing and behavior.
 
+GPU timing (100% = real PS1 time):
+
+| Test | PS1 time |
+|---|---|
+| VRAM-CPU DMA | 100% |
+| CPU-VRAM DMA | 98% |
+| VRAM-VRAM | 98% |
+| RECT | 99% |
+| RECT SEMI | 98% |
+| RECT TEX | 98% |
+| RECT TEX SEMI | 98% |
+| QUAD | 96% |
+| QUAD SEMI | 98% |
+| QUAD TEX | 100% |
+| QUAD TEX SEMI | 100% |
+| QUAD 1/4 OFF | 95% |
+| QUAD 1/2 OFF | 94% |
+
 All other core features, including game compatibility, BIOS support, memory cards, CD image formats, controllers, and save states, remain unchanged.
 
 For general setup and usage instructions, please refer to the official [README](https://github.com/MiSTer-devel/PSX_MiSTer/blob/main/README.md).
