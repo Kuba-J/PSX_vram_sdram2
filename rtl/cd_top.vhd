@@ -1414,7 +1414,9 @@ begin
                end if;
             elsif (working = '1') then -- second processing of recurring commands
                if (workDelay > 0) then
-                  workDelay <= workDelay - 1;
+                  if (workCommand /= x"07" or driveState /= DRIVE_SPINNINGUP or workDelay > 200) then -- MotorOn completes when the spin-up does
+                     workDelay <= workDelay - 1;
+                  end if;
                   if (workCommand = x"1A") then -- GetID
                      -- todo: do region check here...but why?
                      if (workDelay = 10) then FifoResponse_reset <= '1'; end if; 
@@ -2295,8 +2297,8 @@ begin
             if (startMotor = '1' or cmdStartMotor = '1') then
                if (driveState /= DRIVE_SPINNINGUP) then
                   driveState     <= DRIVE_SPINNINGUP;
-                  driveDelay     <= 44100*300;
-                  driveDelayNext <= 44100*300;
+                  driveDelay     <= 75270999; -- spin-up from stop, ~2.2 s measured on a real SCPH-5501 (MotorOn after Stop)
+                  driveDelayNext <= 75270999;
                   driveBusy      <= '1';
                end if;
             end if;

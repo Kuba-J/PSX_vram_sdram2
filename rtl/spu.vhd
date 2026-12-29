@@ -220,6 +220,7 @@ architecture arch of spu is
    signal FifoOut_Empty       : std_logic;
    
    signal FifoOut_Cnt         : integer range 0 to 32;
+   signal FifoOut_dropRead    : std_logic := '0';
    
    -- Data transfer
    signal ramTransferAddr     : unsigned(18 downto 0);
@@ -458,22 +459,64 @@ architecture arch of spu is
    signal reverbLastLeft         : signed(15 downto 0);
    signal reverbLastRight        : signed(15 downto 0);
 
-   signal reverbL_d1             : signed(15 downto 0) := (others => '0');
-   signal reverbL_d2             : signed(15 downto 0) := (others => '0');
-   signal reverbL_d3             : signed(15 downto 0) := (others => '0');
-   signal reverbL_d4             : signed(15 downto 0) := (others => '0');
-   signal reverbR_d1             : signed(15 downto 0) := (others => '0');
-   signal reverbR_d2             : signed(15 downto 0) := (others => '0');
-   signal reverbR_d3             : signed(15 downto 0) := (others => '0');
-   signal reverbR_d4             : signed(15 downto 0) := (others => '0');
    signal reverbDownLeft         : signed(15 downto 0) := (others => '0');
    signal reverbDownRight        : signed(15 downto 0) := (others => '0');
 
-   signal reverbPartA_L          : signed(24 downto 0) := (others => '0');
-   signal reverbPartB_L          : signed(24 downto 0) := (others => '0');
-   signal reverbPartA_R          : signed(24 downto 0) := (others => '0');
-   signal reverbPartB_R          : signed(24 downto 0) := (others => '0');
+   type t_firCoef is array(0 to 20) of integer range -32768 to 32767;
+   constant FIRCOEF : t_firCoef := (-1, 2, -10, 35, -103, 266, -616, 1332, -2960, 10246, 10246, -2960, 1332, -616, 266, -103, 35, -10, 2, -1, 16384);
+
+   function firAge(tap : integer) return integer is
+   begin
+      if (tap = 20) then return 19; else return 38 - 2 * tap; end if;
+   end;
+
+   signal firRam_write           : std_logic := '0';
+   signal firRam_addrA           : unsigned(5 downto 0) := (others => '0');
+   signal firRam_dataA           : std_logic_vector(31 downto 0) := (others => '0');
+   signal firRam_addrB           : unsigned(5 downto 0);
+   signal firRam_dataB           : std_logic_vector(31 downto 0);
+   signal firPos                 : unsigned(5 downto 0) := (others => '0');
+   signal firFill                : integer range 0 to 39 := 0;
+   signal firStart               : std_logic := '0';
+   signal firResultL             : signed(15 downto 0) := (others => '0');
+   signal firResultR             : signed(15 downto 0) := (others => '0');
    
+   signal outRam_write           : std_logic := '0';
+   signal outRam_addrA           : unsigned(5 downto 0) := (others => '0');
+   signal outRam_dataA           : std_logic_vector(15 downto 0) := (others => '0');
+   signal outRam_addrB           : unsigned(5 downto 0);
+   signal outRam_dataB           : std_logic_vector(15 downto 0);
+   signal outPosL                : unsigned(4 downto 0) := (others => '0');
+   signal outPosR                : unsigned(4 downto 0) := (others => '0');
+   signal outFillL               : integer range 0 to 20 := 0;
+   signal outFillR               : integer range 0 to 20 := 0;
+   signal outNewS                : unsigned(4 downto 0);
+   signal outNewO                : unsigned(4 downto 0);
+   signal outFillS               : integer range 0 to 20;
+   signal outFillO               : integer range 0 to 20;
+   signal outStart               : std_logic := '0';
+   signal outSide                : std_logic := '0';
+   signal outExact               : signed(15 downto 0) := (others => '0');
+   signal outNextL               : signed(15 downto 0) := (others => '0');
+   signal outNextR               : signed(15 downto 0) := (others => '0');
+   signal reverbOutLeft          : signed(15 downto 0) := (others => '0');
+   signal reverbOutRight         : signed(15 downto 0) := (others => '0');
+   
+   signal macInPend              : std_logic := '0';
+   signal macOutPend             : std_logic := '0';
+   signal macBusy                : std_logic := '0';
+   signal macJob                 : std_logic := '0';
+   signal macHalf                : std_logic := '0';
+   signal macTap                 : integer range 0 to 20 := 0;
+   signal macProd                : signed(31 downto 0) := (others => '0');
+   signal macProdValid           : std_logic := '0';
+   signal macProdFirst           : std_logic := '0';
+   signal macProdLast            : std_logic := '0';
+   signal macProdDest            : integer range 0 to 2 := 0;
+   signal macAcc                 : signed(31 downto 0) := (others => '0');
+   signal macAccLast             : std_logic := '0';
+   signal macAccDest             : integer range 0 to 2 := 0;
+
    -- noise
    signal noiseLevel             : unsigned(15 downto 0);
    signal noiseCnt               : unsigned(31 downto 0);
@@ -808,6 +851,7 @@ begin
       variable soundmulresult      : signed(39 downto 0);
       variable reverbInputLeft_v   : signed(15 downto 0);
       variable reverbInputRight_v  : signed(15 downto 0);
+      variable reverbOut_v         : signed(15 downto 0);
    begin
       if (rising_edge(clk1x)) then
             
@@ -825,6 +869,10 @@ begin
          adpcm_ram_wren_a        <= (others => '0');
                
          EnvCounterRam_write     <= '0';
+         firRam_write            <= '0';
+         firStart                <= '0';
+         outRam_write            <= '0';
+         outStart                <= '0';
                
          ram_request             <= '0';
          ram_check_irq           <= '0';
@@ -883,20 +931,16 @@ begin
             
             reverbLastLeft       <= (others => '0');
             reverbLastRight      <= (others => '0');
-            reverbL_d1           <= (others => '0');
-            reverbL_d2           <= (others => '0');
-            reverbL_d3           <= (others => '0');
-            reverbL_d4           <= (others => '0');
-            reverbR_d1           <= (others => '0');
-            reverbR_d2           <= (others => '0');
-            reverbR_d3           <= (others => '0');
-            reverbR_d4           <= (others => '0');
             reverbDownLeft       <= (others => '0');
             reverbDownRight      <= (others => '0');
-            reverbPartA_L        <= (others => '0');
-            reverbPartB_L        <= (others => '0');
-            reverbPartA_R        <= (others => '0');
-            reverbPartB_R        <= (others => '0');
+            firPos               <= (others => '0');
+            firFill              <= 0;
+            outPosL              <= (others => '0');
+            outPosR              <= (others => '0');
+            outFillL             <= 0;
+            outFillR             <= 0;
+            reverbOutLeft        <= (others => '0');
+            reverbOutRight       <= (others => '0');
             
             cd_next_left         <= (others => '0');
             cd_next_right        <= (others => '0');
@@ -1887,6 +1931,7 @@ begin
                      ram_isTransfer  <= '1';
                      ram_rnw         <= '1';
                      ramTransferAddr <= ramTransferAddr + 2;
+                     FifoOut_dropRead <= '0';
                   elsif (FifoIn_Empty = '0') then
                      state           <= RAM_WRITE;
                      ram_request     <= '1';
@@ -1917,9 +1962,11 @@ begin
                when RAM_READ =>
                   if (ram_done = '1') then
                      state       <= RAM_WAIT;
-                     FifoOut_Din <= ram_dataRead;
-                     FifoOut_Wr  <= '1';
-                     FifoOut_Cnt <= FifoOut_Cnt + 1;
+                     if (CNT(5 downto 4) = "11" and FifoOut_dropRead = '0') then
+                        FifoOut_Din <= ram_dataRead;
+                        FifoOut_Wr  <= '1';
+                        FifoOut_Cnt <= FifoOut_Cnt + 1;
+                     end if;
                   end if;
                
                when RAM_WRITE =>
@@ -1937,26 +1984,16 @@ begin
                            reverbInputLeft_v  := clamp16(reverbsumleft);
                            reverbInputRight_v := clamp16(reverbsumright);
                         end if;
-                        reverbDownLeft  <= clamp16(shift_right(reverbPartA_L + reverbPartB_L, 4));
-                        reverbDownRight <= clamp16(shift_right(reverbPartA_R + reverbPartB_R, 4));
-                        reverbPartA_L <= resize(reverbInputLeft_v, 25)
-                                         + shift_left(resize(reverbL_d1, 25), 2);
-                        reverbPartB_L <= shift_left(resize(reverbL_d2, 25), 2) + shift_left(resize(reverbL_d2, 25), 1)
-                                         + shift_left(resize(reverbL_d3, 25), 2)
-                                         + resize(reverbL_d4, 25);
-                        reverbPartA_R <= resize(reverbInputRight_v, 25)
-                                         + shift_left(resize(reverbR_d1, 25), 2);
-                        reverbPartB_R <= shift_left(resize(reverbR_d2, 25), 2) + shift_left(resize(reverbR_d2, 25), 1)
-                                         + shift_left(resize(reverbR_d3, 25), 2)
-                                         + resize(reverbR_d4, 25);
-                        reverbL_d4 <= reverbL_d3;
-                        reverbL_d3 <= reverbL_d2;
-                        reverbL_d2 <= reverbL_d1;
-                        reverbL_d1 <= reverbInputLeft_v;
-                        reverbR_d4 <= reverbR_d3;
-                        reverbR_d3 <= reverbR_d2;
-                        reverbR_d2 <= reverbR_d1;
-                        reverbR_d1 <= reverbInputRight_v;
+                        reverbDownLeft  <= firResultL;
+                        reverbDownRight <= firResultR;
+                        firRam_write    <= '1';
+                        firRam_addrA    <= firPos;
+                        firRam_dataA    <= std_logic_vector(reverbInputRight_v) & std_logic_vector(reverbInputLeft_v);
+                        firPos          <= firPos + 1;
+                        if (firFill < 39) then
+                           firFill <= firFill + 1;
+                        end if;
+                        firStart        <= '1';
 
                         if (cnt(7) = '1' and REVERBOFF = '0') then
                            ram_ReverbIndex <= 0;
@@ -2187,11 +2224,28 @@ begin
 
                      when 12 =>
                         -- IVB = clamp16(valueOut6 + apf2posMul);
+                        reverbOut_v := clamp16(resize(reverbReadval6, 25) + soundmulresult15);
                         if (reverbRight = '1') then
-                           reverbLastRight <= clamp16(resize(reverbReadval6, 25) + soundmulresult15);
+                           reverbLastRight <= reverbOut_v;
                         else
-                           reverbLastLeft  <= clamp16(resize(reverbReadval6, 25) + soundmulresult15);
+                           reverbLastLeft  <= reverbOut_v;
                         end if;
+                        
+                        reverbOutLeft  <= outNextL;
+                        reverbOutRight <= outNextR;
+                        outRam_write   <= '1';
+                        outRam_dataA   <= std_logic_vector(reverbOut_v);
+                        if (reverbRight = '1') then
+                           outRam_addrA <= '1' & outPosR;
+                           outPosR      <= outPosR + 1;
+                           if (outFillR < 20) then outFillR <= outFillR + 1; end if;
+                        else
+                           outRam_addrA <= '0' & outPosL;
+                           outPosL      <= outPosL + 1;
+                           if (outFillL < 20) then outFillL <= outFillL + 1; end if;
+                        end if;
+                        outSide        <= reverbRight;
+                        outStart       <= '1';
                         
                         reverb_count <= 0;
                         if (cnt(7) = '1' and REVERBOFF = '0') then
@@ -2224,13 +2278,13 @@ begin
                   reverb_count <= reverb_count + 1;
                   case (reverb_count) is
                      when 0 => 
-                        -- left = (reverbLastLeft * PSXRegs.SPU_REVERB_vLOUT) >> 15;
-                        soundmul1 <= resize(reverbLastLeft, 24); 
+                        -- left = (reverbOutLeft * PSXRegs.SPU_REVERB_vLOUT) >> 15;
+                        soundmul1 <= resize(reverbOutLeft, 24); 
                         soundmul2 <= signed(REVERB_vLOUT); 
                         
                      when 1 =>
-                        -- right = (reverbLastRight * PSXRegs.SPU_REVERB_vROUT) >> 15;
-                        soundmul1 <= resize(reverbLastRight, 24); 
+                        -- right = (reverbOutRight * PSXRegs.SPU_REVERB_vROUT) >> 15;
+                        soundmul1 <= resize(reverbOutRight, 24); 
                         soundmul2 <= signed(REVERB_vROUT); 
                         
                      when 2 =>
@@ -2399,13 +2453,16 @@ begin
          
          if (dma_read = '1' and FifoOut_Cnt > 0) then
             FifoOut_Cnt <= FifoOut_Cnt - 1;
-            if (state = RAM_READ and ram_done = '1') then
+            if (state = RAM_READ and ram_done = '1' and CNT(5 downto 4) = "11" and FifoOut_dropRead = '0') then
                FifoOut_Cnt <= FifoOut_Cnt;
             end if;
          end if;
          
          if (FifoOut_reset = '1') then
             FifoOut_Cnt <= 0;
+            if (state = RAM_READ) then
+               FifoOut_dropRead <= '1'; -- a read issued before the FIFO was cleared must not refill it
+            end if;
          end if;
          
          if (SPUon = '0') then
@@ -2461,8 +2518,164 @@ begin
    REVERB_mAPF1  <= unsigned(REVERB_mLAPF1 ) when (reverbRight = '0') else unsigned(REVERB_mRAPF1 );
    REVERB_mAPF2  <= unsigned(REVERB_mLAPF2 ) when (reverbRight = '0') else unsigned(REVERB_mRAPF2 );
    REVERB_vIN    <=   signed(REVERB_vLIN   ) when (reverbRight = '0') else   signed(REVERB_vRIN   );
-   -- Feed the reverb core from the lightweight 5-tap low-pass output.
+   -- 39-tap FIR from psx-spx for reverb input and output, replaces the 5-tap low-pass.
    reverb_sample <= resize(reverbDownLeft, 24) when (reverbRight = '0') else resize(reverbDownRight, 24);
+
+   iFirRam : entity mem.RamMLAB
+   GENERIC MAP
+   (
+      width         => 32,
+      widthad       => 6,
+      width_byteena => 1
+   )
+   PORT MAP (
+      inclock    => clk1x,
+      wren       => firRam_write,
+      data       => firRam_dataA,
+      wraddress  => std_logic_vector(firRam_addrA),
+      rdaddress  => std_logic_vector(firRam_addrB),
+      q          => firRam_dataB
+   );
+
+   firRam_addrB <= firPos - 1 - to_unsigned(firAge(macTap), 6);
+   
+   iOutRam : entity mem.RamMLAB
+   GENERIC MAP 
+   (
+      width         => 16,
+      widthad       => 6,
+      width_byteena => 1
+   )
+   PORT MAP (
+      inclock    => clk1x,
+      wren       => outRam_write,
+      data       => outRam_dataA,
+      wraddress  => std_logic_vector(outRam_addrA),
+      rdaddress  => std_logic_vector(outRam_addrB),
+      q          => outRam_dataB
+   );
+   
+   outNewS  <= outPosR - 1 when (outSide = '1') else outPosL - 1;
+   outNewO  <= outPosL - 1 when (outSide = '1') else outPosR - 1;
+   outFillS <= outFillR    when (outSide = '1') else outFillL;
+   outFillO <= outFillL    when (outSide = '1') else outFillR;
+   outRam_addrB <= (not outSide) & (outNewO - 9) when (macTap = 20) else outSide & (outNewS - to_unsigned(19 - macTap, 5));
+   
+   process (clk1x)
+      variable macSample : signed(15 downto 0);
+   begin
+      if (rising_edge(clk1x)) then
+      
+         if (reset = '1') then
+         
+            macInPend    <= '0';
+            macOutPend   <= '0';
+            macBusy      <= '0';
+            macProdValid <= '0';
+            macAccLast   <= '0';
+            firResultL   <= (others => '0');
+            firResultR   <= (others => '0');
+            outNextL     <= (others => '0');
+            outNextR     <= (others => '0');
+            
+         else
+         
+            macProdValid <= '0';
+            macProdFirst <= '0';
+            macProdLast  <= '0';
+            macAccLast   <= '0';
+            
+            if (macBusy = '1') then
+               if (macJob = '0') then
+                  if (macHalf = '0') then
+                     macSample := signed(firRam_dataB(15 downto  0));
+                  else
+                     macSample := signed(firRam_dataB(31 downto 16));
+                  end if;
+                  if (firAge(macTap) >= firFill) then
+                     macSample := (others => '0');
+                  end if;
+                  macProdValid <= '1';
+                  if (macTap = 0) then macProdFirst <= '1'; end if;
+                  if (macHalf = '0') then macProdDest <= 0; else macProdDest <= 1; end if;
+                  if (macTap = 20) then
+                     macProdLast <= '1';
+                     macTap      <= 0;
+                     if (macHalf = '0') then
+                        macHalf <= '1';
+                     else
+                        macBusy <= '0';
+                     end if;
+                  else
+                     macTap <= macTap + 1;
+                  end if;
+               else
+                  macSample := signed(outRam_dataB);
+                  if (macTap = 20) then
+                     if (9 >= outFillO) then
+                        macSample := (others => '0');
+                     end if;
+                     outExact <= macSample;
+                     macBusy  <= '0';
+                  else
+                     if (19 - macTap >= outFillS) then
+                        macSample := (others => '0');
+                     end if;
+                     macProdValid <= '1';
+                     macProdDest  <= 2;
+                     if (macTap = 0) then macProdFirst <= '1'; end if;
+                     if (macTap = 19) then macProdLast <= '1'; end if;
+                     macTap <= macTap + 1;
+                  end if;
+               end if;
+               macProd <= macSample * to_signed(FIRCOEF(macTap), 16);
+            else
+               if (macInPend = '1') then
+                  macInPend <= '0';
+                  macBusy   <= '1';
+                  macJob    <= '0';
+                  macHalf   <= '0';
+                  macTap    <= 0;
+               elsif (macOutPend = '1') then
+                  macOutPend <= '0';
+                  macBusy    <= '1';
+                  macJob     <= '1';
+                  macTap     <= 0;
+               end if;
+            end if;
+            
+            if (firStart = '1') then macInPend  <= '1'; end if;
+            if (outStart = '1') then macOutPend <= '1'; end if;
+            
+            if (macProdValid = '1') then
+               if (macProdFirst = '1') then
+                  macAcc <= macProd;
+               else
+                  macAcc <= macAcc + macProd;
+               end if;
+               macAccLast <= macProdLast;
+               macAccDest <= macProdDest;
+            end if;
+            
+            if (macAccLast = '1') then
+               case (macAccDest) is
+                  when 0 => firResultL <= clamp16(shift_right(macAcc, 15));
+                  when 1 => firResultR <= clamp16(shift_right(macAcc, 15));
+                  when 2 =>
+                     if (outSide = '1') then
+                        outNextR <= clamp16(shift_right(macAcc, 14));
+                        outNextL <= outExact;
+                     else
+                        outNextL <= clamp16(shift_right(macAcc, 14));
+                        outNextR <= outExact;
+                     end if;
+               end case;
+            end if;
+            
+         end if;
+         
+      end if;
+   end process;
    
    apf1neg <= x"7FFF" when (REVERB_vAPF1 = x"8000") else (to_signed(0, 16) - signed(REVERB_vAPF1));
    apf2neg <= x"7FFF" when (REVERB_vAPF2 = x"8000") else (to_signed(0, 16) - signed(REVERB_vAPF2));
